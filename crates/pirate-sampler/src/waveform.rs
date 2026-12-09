@@ -2,6 +2,8 @@
 //! and direct drag-to-DAW interaction.
 
 use nih_plug_egui::egui::{self, Color32};
+use parking_lot::{Mutex, MutexGuard};
+use pirate_sampler_dsp::RingBuffer;
 
 use crate::clips::drag_out_selection;
 use crate::editor::{pause_playback_off_lock, toggle_playback, EditorState, LoopSlide};
@@ -10,6 +12,13 @@ use crate::theme;
 const EDGE_GRAB_PX: f32 = 8.0;
 /// Right-button travel below this is a click (toggle playback) rather than a pan drag.
 const SEC_CLICK_SLOP_PX: f32 = 4.0;
+/// Thickness of the metal bezel around the waveform glass, in points. Kept as thin as the
+/// artwork allows so the plot reads full-bleed.
+const BEZEL_EDGE: f32 = 6.0;
+/// UV inset of the 9-slice border. The artwork's border is 64/384 of its width; taking the outer
+/// 48 px keeps each corner screw inside its corner cell, so the thin frame shows one small screw
+/// per corner instead of smearing them along the edges.
+const BEZEL_UV_INSET: f32 = 48.0 / 384.0;
 
 /// Pixel x for a normalized buffer position inside the visible `view` window.
 fn x_at_t(t: f32, plot_rect: egui::Rect, view: (f32, f32)) -> f32 {
@@ -37,16 +46,20 @@ pub fn draw_waveform_card(
     );
     let painter = ui.painter_at(plot_rect);
 
-    painter.rect_filled(
-        plot_rect,
-        egui::CornerRadius::ZERO,
-        Color32::from_rgb(19, 17, 12),
-    );
-    draw_bezel(ui, &painter, plot_rect);
+    painter.rect_filled(plot_rect, egui::CornerRadius::ZERO, theme::plot_bg());
+    if !theme::is_monochrome() {
+        draw_bezel(ui, &painter, plot_rect);
+    }
 
     let mid = plot_rect.center().y;
 
-    let num_buckets = ((plot_rect.width() / 7.0) as usize).clamp(1, 512);
+    // The monochrome renderer keeps the original one-bucket-per-pixel density; the LED
+    // columns need wider buckets so their segments stay distinct.
+    let num_buckets = if theme::is_monochrome() {
+        (plot_rect.width().max(32.0) as usize).clamp(32, 2048)
+    } else {
+        ((plot_rect.width() / 7.0) as usize).clamp(1, 512)
+    };
     let (view_start, view_end) = ed.view_range;
     let visible_start = view_start.max(0.0);
     let visible_end = view_end.min(1.0);
@@ -55,22 +68,14 @@ pub fn draw_waveform_card(
     let (peaks, playhead) =
         waveform_snapshot(ed, num_buckets, visible_buckets, visible_start, visible_end);
 
-    let glass_painter = painter.with_clip_rect(plot_rect.shrink(13.0));
-    draw_peaks(&glass_painter, plot_rect, ed.view_range, &peaks, is_empty);
-    // A low-opacity reflection sits over the LEDs, not over selection handles.
-    let glass = plot_rect.shrink(13.0);
-    if glass.is_positive() {
-        glass_painter.add(egui::Shape::convex_polygon(
-            vec![
-                glass.left_top(),
-                glass.right_top(),
-                egui::pos2(glass.right(), glass.top() + glass.height() * 0.16),
-                egui::pos2(glass.left(), glass.top() + glass.height() * 0.32),
-            ],
-            Color32::from_rgba_unmultiplied(255, 235, 195, 8),
-            egui::Stroke::NONE,
-        ));
-    }
+    // The monochrome waveform fills the card; the bezelled one clips to the glass.
+    let peaks_clip = if theme::is_monochrome() {
+        plot_rect
+    } else {
+        plot_rect.shrink(BEZEL_EDGE)
+    };
+    let peaks_painter = painter.with_clip_rect(peaks_clip);
+    draw_peaks(&peaks_painter, plot_rect, ed.view_range, &peaks, is_empty);
 
     let hovering_edge = handle_pointer_interaction(ui, &response, plot_rect, ed);
 
@@ -96,11 +101,10 @@ fn draw_bezel(ui: &egui::Ui, painter: &egui::Painter, rect: egui::Rect) {
         None => {
             // Size comes from the PNG header rather than being hardcoded here,
             // so re-exporting the bezel at another resolution needs no code change.
-            let decoded = image::load_from_memory(include_bytes!(
-                "../../../assets/waveform-bezel.png"
-            ))
-            .expect("waveform-bezel.png failed to decode")
-            .to_rgba8();
+            let decoded =
+                image::load_from_memory(include_bytes!("../../../assets/waveform-bezel.png"))
+                    .expect("waveform-bezel.png failed to decode")
+                    .to_rgba8();
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [decoded.width() as usize, decoded.height() as usize],
                 decoded.as_raw(),
@@ -113,7 +117,7 @@ fn draw_bezel(ui: &egui::Ui, painter: &egui::Painter, rect: egui::Rect) {
             texture
         }
     };
-    let edge = 13.0_f32.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    let edge = BEZEL_EDGE.min(rect.width() * 0.5).min(rect.height() * 0.5);
     let xs = [
         rect.left(),
         rect.left() + edge,
@@ -126,7 +130,7 @@ fn draw_bezel(ui: &egui::Ui, painter: &egui::Painter, rect: egui::Rect) {
         rect.bottom() - edge,
         rect.bottom(),
     ];
-    let uv = [0.0, 32.0 / 192.0, 160.0 / 192.0, 1.0];
+    let uv = [0.0, BEZEL_UV_INSET, 1.0 - BEZEL_UV_INSET, 1.0];
     for row in 0..3 {
         for col in 0..3 {
             if row == 1 && col == 1 {
@@ -164,14 +168,17 @@ fn draw_peaks(
             egui::Align2::CENTER_CENTER,
             "Waiting for audio signal...",
             theme::font_body(),
-            theme::MUTED,
+            theme::muted(),
         );
+    } else if theme::is_monochrome() {
+        draw_envelope_peaks(painter, plot_rect, view_range, peaks);
     } else {
         let n = peaks.len() as f32;
         let max_peak = peaks.iter().fold(0.0_f32, |acc, &(l, r)| acc.max(l.max(r)));
         // Each time bucket is a bottom-up column of horizontal LED segments.
         let pitch = 6.0;
-        let height = (plot_rect.height() - 28.0).max(0.0);
+        let baseline = BEZEL_EDGE + 2.0;
+        let height = (plot_rect.height() - 2.0 * baseline).max(0.0);
         let segment_width = (plot_rect.width()
             / num_columns_for_view(peaks.len(), visible_start, visible_end, view_range))
         .min(5.0);
@@ -184,14 +191,16 @@ fn draw_peaks(
             } else {
                 0.0
             };
-            let rows = (amplitude * height / pitch).floor() as i32;
-            for row in 0..=rows {
-                let y = plot_rect.bottom() - 14.0 - row as f32 * pitch;
-                let color = if row as f32 * pitch > height * 0.8 {
-                    theme::DANGER
-                } else {
-                    theme::ACCENT
-                };
+            // Silence (including gaps recorded between takes) draws no dashes at all; any real
+            // signal shows at least one.
+            let count = if raw_amp < SILENCE_FLOOR {
+                0
+            } else {
+                (amplitude * height / pitch).floor() as i32 + 1
+            };
+            for row in 0..count {
+                let y = plot_rect.bottom() - baseline - row as f32 * pitch;
+                let color = dash_colour(row as f32 * pitch / height.max(1.0));
                 painter.line_segment(
                     [
                         egui::pos2(x - segment_width * 0.5, y),
@@ -204,15 +213,132 @@ fn draw_peaks(
     }
 }
 
+/// Peak level below which a column counts as silent and draws no dashes (about -80 dBFS).
+const SILENCE_FLOOR: f32 = 1e-4;
+
+/// Dash colours from the bottom of the plot (quiet) to the top (loudest peaks).
+const DASH_STOPS: [Color32; 4] = [
+    Color32::from_rgb(0x8B, 0x5C, 0xF6), // purple
+    Color32::from_rgb(0xD9, 0x46, 0xEF), // magenta
+    Color32::from_rgb(0xF9, 0x73, 0x16), // orange
+    Color32::from_rgb(0xFB, 0xBF, 0x24), // amber
+];
+
+/// The colour of a dash at `level` (0 = bottom of the plot, 1 = top), blended between the stops.
+fn dash_colour(level: f32) -> Color32 {
+    let pos = level.clamp(0.0, 1.0) * (DASH_STOPS.len() - 1) as f32;
+    let i = (pos.floor() as usize).min(DASH_STOPS.len() - 2);
+    DASH_STOPS[i].lerp_to_gamma(DASH_STOPS[i + 1], pos - i as f32)
+}
+
+/// The original monochrome waveform: a symmetric filled envelope with a bright contour.
+fn draw_envelope_peaks(
+    painter: &egui::Painter,
+    plot_rect: egui::Rect,
+    view_range: (f32, f32),
+    peaks: &[(f32, f32)],
+) {
+    let visible_start = view_range.0.max(0.0);
+    let visible_end = view_range.1.min(1.0);
+    let mid = plot_rect.center().y;
+    let half_h = (plot_rect.height() * 0.5 - 2.0).max(6.0);
+    let n = peaks.len() as f32;
+    let max_peak = peaks.iter().fold(0.0_f32, |acc, &(l, r)| acc.max(l.max(r)));
+
+    let outer_fill = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 89);
+    let mid_fill = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 153);
+    let core_fill = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 217);
+    let contour_stroke = egui::Stroke::new(1.0_f32, theme::text());
+
+    let mut prev_top: Option<egui::Pos2> = None;
+    let mut prev_bot: Option<egui::Pos2> = None;
+
+    for (i, (l, r)) in peaks.iter().enumerate() {
+        let t = visible_start + (i as f32 + 0.5) / n * (visible_end - visible_start);
+        let x = x_at_t(t, plot_rect, view_range);
+        let raw_amp = l.max(*r).clamp(0.0, 1.0);
+        let norm_amp = if max_peak > 1e-6 {
+            (raw_amp / max_peak).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bar_h = if norm_amp > 0.001 {
+            (norm_amp * half_h).max(1.5)
+        } else {
+            1.0
+        };
+        let y0 = mid - bar_h;
+        let y1 = mid + bar_h;
+
+        painter.line_segment(
+            [egui::pos2(x, y0), egui::pos2(x, y1)],
+            egui::Stroke::new(1.25_f32, outer_fill),
+        );
+        let mid_h = (bar_h * 0.68).max(0.8);
+        painter.line_segment(
+            [egui::pos2(x, mid - mid_h), egui::pos2(x, mid + mid_h)],
+            egui::Stroke::new(1.25_f32, mid_fill),
+        );
+        let core_h = (bar_h * 0.36).max(0.6);
+        painter.line_segment(
+            [egui::pos2(x, mid - core_h), egui::pos2(x, mid + core_h)],
+            egui::Stroke::new(1.25_f32, core_fill),
+        );
+
+        let top_pt = egui::pos2(x, y0);
+        let bot_pt = egui::pos2(x, y1);
+        if let (Some(pt), Some(pb)) = (prev_top, prev_bot) {
+            painter.line_segment([pt, top_pt], contour_stroke);
+            painter.line_segment([pb, bot_pt], contour_stroke);
+        }
+        prev_top = Some(top_pt);
+        prev_bot = Some(bot_pt);
+    }
+}
+
 fn num_columns_for_view(count: usize, start: f32, end: f32, view: (f32, f32)) -> f32 {
     let fraction = ((end - start) / (view.1 - view.0)).max(f32::EPSILON);
     (count as f32 / fraction).max(1.0)
 }
 
-/// One locked snapshot of the peaks and playhead for this frame.
+/// Frames scanned per ring-lock hold while computing peaks.
 ///
-/// Both reads share one ring lock, and the guard is dropped before interaction can mutate the
-/// ring, so repainting never competes with an edit.
+/// The audio thread takes the same lock every PipeWire cycle (2.7 ms at a 128-frame quantum).
+/// Scanning a long capture in one hold made it miss cycles, which glitched every stream in the
+/// graph (e.g. a browser playing alongside). ~16k frames keeps each hold in the tens of
+/// microseconds.
+const PEAK_FRAMES_PER_LOCK: usize = 16_384;
+
+/// Peaks for `buckets` across a normalized view, yielding the ring lock to a waiting audio thread
+/// between chunks so a long capture never stalls `process()`.
+fn peaks_yielding(
+    ring: &Mutex<RingBuffer>,
+    buckets: usize,
+    view_start: f32,
+    view_end: f32,
+) -> Vec<(f32, f32)> {
+    let mut guard = ring.lock();
+    let Some(window) = guard.peak_window(view_start, view_end) else {
+        return Vec::new();
+    };
+    let frames_per_bucket = window.1 / buckets.max(1) + 1;
+    let mut peaks = Vec::with_capacity(buckets);
+    let mut scanned = 0;
+    for b in 0..buckets {
+        peaks.push(guard.bucket_peak(window, buckets, b));
+        scanned += frames_per_bucket;
+        if scanned >= PEAK_FRAMES_PER_LOCK {
+            MutexGuard::bump(&mut guard);
+            scanned = 0;
+        }
+    }
+    peaks
+}
+
+/// Peaks and playhead for this frame.
+///
+/// The peak scan yields the ring lock between chunks (see [`peaks_yielding`]); all guards are
+/// dropped before interaction can mutate the ring, so repainting never competes with an edit.
 fn waveform_snapshot(
     ed: &mut EditorState,
     num_buckets: usize,
@@ -222,11 +348,10 @@ fn waveform_snapshot(
 ) -> (Vec<(f32, f32)>, Option<f32>) {
     let freeze = ed.freeze_view;
     let mut frozen = ed.frozen_peaks.take();
-    let ring = ed.ring.lock();
     let peaks = if freeze {
         let needs_snap = frozen.as_ref().is_none_or(|v| v.len() != num_buckets);
         if needs_snap {
-            frozen = Some(ring.waveform_peaks(num_buckets));
+            frozen = Some(peaks_yielding(&ed.ring, num_buckets, 0.0, 1.0));
         }
         let snap = frozen.as_ref().expect("snapshot was just populated");
         if snap.is_empty() {
@@ -241,10 +366,9 @@ fn waveform_snapshot(
                 .collect()
         }
     } else {
-        ring.waveform_peaks_range(visible_buckets, visible_start, visible_end)
+        peaks_yielding(&ed.ring, visible_buckets, visible_start, visible_end)
     };
-    let playhead = ring.playhead_fraction();
-    drop(ring);
+    let playhead = ed.ring.lock().playhead_fraction();
     ed.frozen_peaks = frozen;
     (peaks, playhead)
 }
@@ -274,11 +398,11 @@ fn handle_pointer_interaction(
         .button_released(egui::PointerButton::Secondary);
     // While a selection loops, a drag outside the brace scrubs the captured audio under the fixed
     // loop instead of drawing a new selection.
-    let (looping, filled_frames) = {
+    let (looping, timeline_frames) = {
         let ring = ed.ring.lock();
         (
             ed.selection.is_some() && ring.is_looping(),
-            ring.filled_frames(),
+            ring.capacity_frames(),
         )
     };
 
@@ -314,8 +438,7 @@ fn handle_pointer_interaction(
             let range = end - start;
             let new_range = (range * factor).clamp(0.01, 1.0);
             let cursor_abs = start + cursor_t * range;
-            let new_start =
-                (cursor_abs - cursor_t * new_range).clamp(-0.9 * new_range, 1.0 - 0.1 * new_range);
+            let new_start = clamp_view_start(cursor_abs - cursor_t * new_range, new_range);
             let new_end = new_start + new_range;
             ed.view_range = (new_start, new_end);
         }
@@ -348,9 +471,7 @@ fn handle_pointer_interaction(
         let cur_t = (pos.x - plot_rect.left()) / plot_rect.width();
         let (orig_start, orig_end) = ed.pan_start_range;
         let range = (orig_end - orig_start).clamp(0.0, 1.0);
-        // Keep at least 10% of the view overlapping the recording, even at full zoom.
-        let new_start =
-            (orig_start - (cur_t - start_t) * range).clamp(-0.9 * range, 1.0 - 0.1 * range);
+        let new_start = clamp_view_start(orig_start - (cur_t - start_t) * range, range);
         ed.view_range = (new_start, new_start + range);
     }
 
@@ -359,6 +480,7 @@ fn handle_pointer_interaction(
     if ed.is_panning && !secondary_down {
         ed.is_panning = false;
         ed.pan_start_pos = None;
+        commit_pan_past_now(ed);
     }
 
     // Selection editing is left-button only. It is driven by explicit primary-button events
@@ -414,7 +536,7 @@ fn handle_pointer_interaction(
             if let Some(pos) = pointer {
                 let t = t_at_x(pos.x, plot_rect, view).clamp(0.0, 1.0);
                 if ed.loop_slide.is_some() {
-                    apply_loop_slide(ed, t, filled_frames);
+                    apply_loop_slide(ed, t, timeline_frames);
                 } else if let Some(anchor) = ed.drag_anchor {
                     ed.selection = Some((anchor, t));
                     // A running loop follows the brace live, so widening the selection auditions
@@ -470,18 +592,59 @@ fn handle_pointer_interaction(
     hovering_edge
 }
 
+/// Keep a `range`-wide view overlapping the timeline by at least 10%.
+///
+/// Panning may reveal empty space on either side, including past "now" at the right, even at
+/// full zoom-out.
+fn clamp_view_start(start: f32, range: f32) -> f32 {
+    start.clamp(-0.9 * range, 1.0 - 0.1 * range)
+}
+
+/// Turn a pan past "now" into a gap on the tape, so the record point is back at the right edge.
+///
+/// While dragging, the view slides and leaves empty space to the right of the newest audio. On
+/// release that empty stretch is recorded as silence and the view shifts by the same amount, so
+/// the picture does not move: the old audio stays pushed left and new audio fills in from the
+/// right edge. This is how you leave space between takes: record, pause, drag left, resume.
+/// Skipped while playback runs, since it reads the current layout.
+fn commit_pan_past_now(ed: &mut EditorState) {
+    let (start, end) = ed.view_range;
+    let excess = end - 1.0;
+    if excess <= 0.0 {
+        return;
+    }
+    let mut guard = ed.ring.lock();
+    if guard.is_playing() {
+        return;
+    }
+    let mut remaining = (f64::from(excess) * guard.capacity_frames() as f64).round() as usize;
+    // Same chunking as the peak scan: never hold the lock long enough to stall `process()`.
+    while remaining > 0 {
+        let written = guard.write_silence(remaining.min(PEAK_FRAMES_PER_LOCK));
+        if written == 0 {
+            return;
+        }
+        remaining -= written;
+        MutexGuard::bump(&mut guard);
+    }
+    drop(guard);
+    ed.view_range = (start - excess, 1.0);
+    // A frozen view must show the gap too.
+    ed.frozen_peaks = None;
+}
+
 /// Rotate the captured audio so it follows the pointer under the fixed loop.
 ///
 /// The brace and the playhead stay put; the audio moves by `pointer_t - anchor` frames, wrapping
 /// inside the filled capture, and the loop keeps auditioning whatever is underneath it.
-fn apply_loop_slide(ed: &mut EditorState, pointer_t: f32, filled: usize) {
+fn apply_loop_slide(ed: &mut EditorState, pointer_t: f32, timeline_frames: usize) {
     let Some(mut slide) = ed.loop_slide else {
         return;
     };
-    if filled == 0 {
+    if timeline_frames == 0 {
         return;
     }
-    let desired = ((pointer_t - slide.anchor) * filled as f32).round() as i64;
+    let desired = ((pointer_t - slide.anchor) * timeline_frames as f32).round() as i64;
     let delta = desired - slide.applied;
     if delta == 0 {
         return;
@@ -511,9 +674,10 @@ fn draw_selection_overlay(
     let x1 = (plot_rect.left()
         + ((end_n - view_start) / (view_end - view_start)) * plot_rect.width())
     .max(x0 + 2.0);
+    let glass = plot_rect.shrink(BEZEL_EDGE);
     let sel_rect = egui::Rect::from_min_max(
-        egui::pos2(x0, plot_rect.top() + 1.0),
-        egui::pos2(x1, plot_rect.bottom() - 1.0),
+        egui::pos2(x0, glass.top() + 1.0),
+        egui::pos2(x1, glass.bottom() - 1.0),
     );
 
     painter.rect_filled(
@@ -524,16 +688,16 @@ fn draw_selection_overlay(
     painter.rect_stroke(
         sel_rect,
         egui::CornerRadius::ZERO,
-        egui::Stroke::new(1.0_f32, theme::ACCENT),
+        egui::Stroke::new(1.0_f32, theme::accent()),
         egui::StrokeKind::Inside,
     );
 
     let handle_w = 6.0;
     let handle_h = 28.0_f32.min((plot_rect.height() - 6.0).max(8.0));
     let handle_color = if active_edge {
-        theme::ACCENT_HOVER
+        theme::accent_hover()
     } else {
-        theme::ACCENT
+        theme::accent()
     };
     for &edge_x in &[x0, x1] {
         if edge_x < plot_rect.left() || edge_x > plot_rect.right() {
@@ -552,7 +716,7 @@ fn draw_selection_overlay(
                 egui::pos2(h_rect.center().x, h_rect.top() + 6.0),
                 egui::pos2(h_rect.center().x, h_rect.bottom() - 6.0),
             ],
-            egui::Stroke::new(1.0_f32, theme::BG),
+            egui::Stroke::new(1.0_f32, theme::bg()),
         );
     }
 }
@@ -571,43 +735,45 @@ fn draw_playhead(
         return;
     }
     let x = x_at_t(t, plot_rect, view_range);
+    let glass = plot_rect.shrink(BEZEL_EDGE);
     painter.line_segment(
         [
-            egui::pos2(x, plot_rect.top() + 1.0),
-            egui::pos2(x, plot_rect.bottom() - 1.0),
+            egui::pos2(x, glass.top() + 1.0),
+            egui::pos2(x, glass.bottom() - 1.0),
         ],
-        egui::Stroke::new(1.5_f32, theme::ACCENT_HOVER),
+        egui::Stroke::new(1.5_f32, theme::accent_hover()),
     );
     let tri_w = 4.0;
-    let tri_h = 6.0_f32.min(plot_rect.height() * 0.4);
+    let tri_h = 6.0_f32.min(glass.height() * 0.4);
     painter.add(egui::Shape::convex_polygon(
         vec![
-            egui::pos2(x - tri_w, plot_rect.top() + 1.0),
-            egui::pos2(x + tri_w, plot_rect.top() + 1.0),
-            egui::pos2(x, plot_rect.top() + 1.0 + tri_h),
+            egui::pos2(x - tri_w, glass.top() + 1.0),
+            egui::pos2(x + tri_w, glass.top() + 1.0),
+            egui::pos2(x, glass.top() + 1.0 + tri_h),
         ],
-        theme::ACCENT_HOVER,
+        theme::accent_hover(),
         egui::Stroke::NONE,
     ));
 }
 
 fn draw_state_stamp(painter: &egui::Painter, plot_rect: egui::Rect, stamp_text: &str) {
-    let galley = painter.layout_no_wrap(stamp_text.to_string(), theme::font_small(), theme::TEXT);
+    let galley = painter.layout_no_wrap(stamp_text.to_string(), theme::font_small(), theme::text());
     let stamp_w = galley.size().x + 20.0;
     let stamp_h = 24.0;
+    let glass = plot_rect.shrink(BEZEL_EDGE);
     let stamp_rect = egui::Rect::from_min_size(
-        egui::pos2(plot_rect.right() - stamp_w - 10.0, plot_rect.top() + 10.0),
+        egui::pos2(glass.right() - stamp_w - 10.0, glass.top() + 10.0),
         egui::vec2(stamp_w, stamp_h),
     );
     painter.rect_filled(
         stamp_rect,
         egui::CornerRadius::same(theme::CONTROL_RADIUS),
-        theme::BG,
+        theme::bg(),
     );
     painter.rect_stroke(
         stamp_rect,
         egui::CornerRadius::same(theme::CONTROL_RADIUS),
-        egui::Stroke::new(1.0_f32, theme::TEXT),
+        egui::Stroke::new(1.0_f32, theme::text()),
         egui::StrokeKind::Inside,
     );
     painter.galley(
@@ -616,7 +782,7 @@ fn draw_state_stamp(painter: &egui::Painter, plot_rect: egui::Rect, stamp_text: 
             stamp_rect.center().y - galley.size().y * 0.5,
         ),
         galley,
-        theme::TEXT,
+        theme::text(),
     );
 }
 
@@ -625,7 +791,7 @@ mod tests {
     use std::sync::Arc;
 
     use parking_lot::Mutex;
-    use pirate_sampler_dsp::{BufferDuration, RingBuffer};
+    use pirate_sampler_dsp::RingBuffer;
 
     use super::*;
 
@@ -639,7 +805,8 @@ mod tests {
 
     impl Harness {
         fn new(view: (f32, f32), selection: Option<(f32, f32)>) -> Self {
-            let ring = RingBuffer::with_max_duration(48_000.0, BufferDuration::new(1.0));
+            // One second of timeline, so `fill(48_000)` fills it exactly.
+            let ring = RingBuffer::with_capacity(48_000.0, 48_000);
             let mut ed = EditorState::new(Arc::new(Mutex::new(ring)));
             ed.view_range = view;
             ed.selection = selection;
@@ -730,22 +897,77 @@ mod tests {
     }
 
     #[test]
-    fn right_drag_pans_full_view_in_both_directions() {
-        for dx in [-80.0, 80.0] {
-            let mut h = Harness::new((0.0, 1.0), None);
-            h.drag(
-                START,
-                START + egui::vec2(dx, 0.0),
-                egui::PointerButton::Secondary,
-            );
-            assert!(
-                h.ed.view_range.0 * dx < 0.0,
-                "view should follow the drag: {:?}",
-                h.ed.view_range
-            );
-            assert!((h.ed.view_range.1 - h.ed.view_range.0 - 1.0).abs() < 1e-5);
-            assert_eq!(h.ed.selection, None);
-        }
+    fn right_drag_right_pans_full_view_into_the_past() {
+        let mut h = Harness::new((0.0, 1.0), None);
+        h.drag(
+            START,
+            START + egui::vec2(80.0, 0.0),
+            egui::PointerButton::Secondary,
+        );
+        assert!(h.ed.view_range.0 < 0.0, "{:?}", h.ed.view_range);
+        assert!((h.ed.view_range.1 - h.ed.view_range.0 - 1.0).abs() < 1e-5);
+        assert_eq!(h.ed.selection, None);
+    }
+
+    #[test]
+    fn right_drag_left_pushes_the_audio_left_and_keeps_now_at_the_right_edge() {
+        let mut h = Harness::new((0.0, 1.0), None);
+        h.fill(48_000);
+        h.drag(
+            START,
+            START - egui::vec2(120.0, 0.0),
+            egui::PointerButton::Secondary,
+        );
+        // The view snaps back so the record point is the right edge again...
+        assert_eq!(h.ed.view_range.1, 1.0, "{:?}", h.ed.view_range);
+        assert!(
+            (h.ed.view_range.0 - 0.0).abs() < 1e-5,
+            "{:?}",
+            h.ed.view_range
+        );
+        // ...and the dragged-open space is now silence at the newest end of the tape.
+        let ring = h.ed.ring.lock();
+        let newest = ring.read_logical(ring.filled_frames() - 1).unwrap();
+        assert_eq!(newest, (0.0, 0.0));
+        // Frames were valued by index, so the oldest survivor's value is how many fell off.
+        let gap = ring.read_logical(0).unwrap().0 as usize;
+        assert!(
+            (8_000..12_000).contains(&gap),
+            "about 120/600 of the plot became silence, got {gap} frames"
+        );
+    }
+
+    #[test]
+    fn pause_drag_left_resume_leaves_a_gap_between_takes() {
+        let mut h = Harness::new((0.0, 1.0), None);
+        h.fill(24_000); // first take
+        h.ed.ring.lock().set_paused(true);
+        h.drag(
+            START,
+            START - egui::vec2(120.0, 0.0),
+            egui::PointerButton::Secondary,
+        );
+        assert_eq!(
+            h.ed.view_range.1, 1.0,
+            "the record point is back at the right edge"
+        );
+        h.ed.ring.lock().set_paused(false);
+        h.ed.ring.lock().write_frame(9.0, -9.0); // second take
+
+        let ring = h.ed.ring.lock();
+        let filled = ring.filled_frames();
+        assert_eq!(ring.read_logical(filled - 1), Some((9.0, -9.0)));
+        assert_eq!(
+            ring.read_logical(filled - 2),
+            Some((0.0, 0.0)),
+            "silence before take two"
+        );
+        let first_take_end = (0..filled)
+            .rev()
+            .find(|&i| ring.read_logical(i).unwrap().0 == 23_999.0)
+            .expect("the first take is still in the buffer");
+        let gap = filled - 1 - first_take_end - 1;
+        assert!((8_000..12_000).contains(&gap), "gap of {gap} frames");
     }
 
     #[test]
@@ -992,5 +1214,15 @@ mod tests {
             "panning must not start playback"
         );
         assert!(h.ed.view_range.0 < 0.25, "right-drag must still pan");
+    }
+
+    #[test]
+    fn dash_colours_run_purple_to_amber() {
+        assert_eq!(dash_colour(0.0), DASH_STOPS[0]);
+        assert_eq!(dash_colour(1.0), DASH_STOPS[3]);
+        assert_eq!(dash_colour(2.0 / 3.0), DASH_STOPS[2]);
+        // Out-of-range levels clamp instead of panicking.
+        assert_eq!(dash_colour(-1.0), DASH_STOPS[0]);
+        assert_eq!(dash_colour(5.0), DASH_STOPS[3]);
     }
 }

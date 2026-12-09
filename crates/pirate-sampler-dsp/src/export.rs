@@ -45,22 +45,41 @@ pub fn write_selection_wav(
     selection: Selection,
     path: impl AsRef<Path>,
 ) -> Result<(), WavExportError> {
+    let samples = copy_selection(buffer, selection)?;
+    write_interleaved_wav(&samples, buffer.sample_rate(), path)
+}
+
+/// Copy a logical selection into interleaved stereo samples, ready for [`write_interleaved_wav`].
+///
+/// Callers sharing the ring with the audio thread copy under the lock and write the file after
+/// releasing it, so disk I/O never blocks `process()`.
+pub fn copy_selection(
+    buffer: &RingBuffer,
+    selection: Selection,
+) -> Result<Vec<f32>, WavExportError> {
     if selection.is_empty() {
         return Err(WavExportError::EmptySelection);
     }
-    let samples = buffer
+    buffer
         .copy_selection_interleaved(selection)
-        .ok_or(WavExportError::OutOfRange)?;
+        .ok_or(WavExportError::OutOfRange)
+}
 
+/// Write interleaved stereo samples to `path` as 32-bit float WAV at `sample_rate`.
+pub fn write_interleaved_wav(
+    samples: &[f32],
+    sample_rate: f32,
+    path: impl AsRef<Path>,
+) -> Result<(), WavExportError> {
     let spec = WavSpec {
         channels: 2,
-        sample_rate: buffer.sample_rate().round().max(1.0) as u32,
+        sample_rate: sample_rate.round().max(1.0) as u32,
         bits_per_sample: 32,
         sample_format: SampleFormat::Float,
     };
 
     let mut writer = WavWriter::create(path.as_ref(), spec)?;
-    for &s in &samples {
+    for &s in samples {
         writer.write_sample(s)?;
     }
     writer.finalize()?;

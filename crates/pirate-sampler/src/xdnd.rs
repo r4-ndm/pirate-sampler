@@ -171,7 +171,8 @@ mod imp {
             let ry = ptr.root_y as i32;
             let button1_down = ptr.mask.contains(KeyButMask::BUTTON1);
 
-            let new_target = find_xdnd_aware(&conn, root, win, rx, ry, atoms.xdnd_aware);
+            let (new_target, target_version) =
+                find_xdnd_aware(&conn, root, win, rx, ry, atoms.xdnd_aware);
             if new_target != current_target {
                 if current_target != x11rb::NONE {
                     send_leave(&conn, win, current_target, &atoms);
@@ -179,7 +180,7 @@ mod imp {
                 current_target = new_target;
                 target_accepted = false;
                 if current_target != x11rb::NONE {
-                    send_enter(&conn, win, current_target, &atoms);
+                    send_enter(&conn, win, current_target, &atoms, target_version);
                     send_position(&conn, win, current_target, &atoms, rx, ry);
                     last_pos = (rx, ry);
                 }
@@ -248,19 +249,21 @@ mod imp {
         x: i32,
         y: i32,
         xdnd_aware: Atom,
-    ) -> Window {
+    ) -> (Window, u32) {
         let mut cur = root;
         let mut aware_win = x11rb::NONE;
+        let mut aware_version = XDND_VERSION;
 
         while cur != x11rb::NONE && cur != self_win {
             if let Ok(cookie) = conn.get_property(false, cur, xdnd_aware, AtomEnum::ANY, 0, 1) {
                 if let Ok(reply) = cookie.reply() {
-                    if let Some(version) = reply.value32().and_then(|mut it| it.next()) {
-                        if version >= 3 {
-                            aware_win = cur;
-                        }
-                    } else if reply.value.first().copied().unwrap_or(0) >= 3 {
+                    let version = reply
+                        .value32()
+                        .and_then(|mut it| it.next())
+                        .unwrap_or_else(|| u32::from(reply.value.first().copied().unwrap_or(0)));
+                    if version >= 3 {
                         aware_win = cur;
+                        aware_version = version;
                     }
                 }
             }
@@ -272,7 +275,16 @@ mod imp {
             };
             cur = trans.child;
         }
-        aware_win
+        (aware_win, aware_version)
+    }
+
+    /// Protocol version to speak with a target advertising `target_version` in `XdndAware`.
+    ///
+    /// The XDND spec has the source use the lower of the two. JUCE plugins (e.g. Amigo) advertise
+    /// version 3 and silently ignore an `XdndEnter` that claims a newer one, so always sending 5
+    /// made drops onto them do nothing.
+    pub(super) fn negotiated_version(target_version: u32) -> u32 {
+        target_version.min(XDND_VERSION)
     }
 
     fn handle_selection_request(
@@ -339,14 +351,20 @@ mod imp {
         let _ = conn.flush();
     }
 
-    fn send_enter(conn: &RustConnection, src: Window, target: Window, atoms: &Atoms) {
+    fn send_enter(
+        conn: &RustConnection,
+        src: Window,
+        target: Window,
+        atoms: &Atoms,
+        target_version: u32,
+    ) {
         let ev = ClientMessageEvent::new(
             32,
             target,
             atoms.xdnd_enter,
             [
                 src,
-                XDND_VERSION << 24,
+                negotiated_version(target_version) << 24,
                 atoms.mime_urilist,
                 atoms.mime_string,
                 0,
@@ -392,5 +410,22 @@ mod imp {
             [src, 0, x11rb::CURRENT_TIME, 0, 0],
         );
         let _ = conn.send_event(false, target, EventMask::NO_EVENT, ev);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::imp::negotiated_version;
+
+    #[test]
+    fn speaks_the_targets_older_protocol_version() {
+        assert_eq!(negotiated_version(3), 3, "JUCE plugins such as Amigo");
+        assert_eq!(negotiated_version(4), 4);
+        assert_eq!(negotiated_version(5), 5, "Bitwig");
+        assert_eq!(
+            negotiated_version(9),
+            5,
+            "never claim more than we implement"
+        );
     }
 }
