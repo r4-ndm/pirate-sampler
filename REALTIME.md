@@ -12,7 +12,11 @@
 ## Current trade-off
 
 v1 uses `parking_lot::Mutex` around the ring so the UI can snapshot/export.
-Locks are kept short; the audio thread should rarely contend. A scrub bake rotates up to the
+Locks are kept short; the audio thread should rarely contend. Any GUI work that is O(capture)
+must not hold the lock in one piece: a stalled `process()` makes PipeWire xrun the **whole
+graph**, so other apps (e.g. a browser) crackle too. The waveform peak scan runs in ~16k-frame
+chunks and `MutexGuard::bump`s the lock between them, and WAV export copies the selection under
+the lock but writes the file after releasing it. A scrub bake rotates up to the
 whole capture on the GUI thread without the ring lock: the audio thread records into a small
 parking ring for the duration of the bake, and those frames are appended afterwards. A later
 revision can move to a lock-free ring + `triple_buffer` peaks publish.

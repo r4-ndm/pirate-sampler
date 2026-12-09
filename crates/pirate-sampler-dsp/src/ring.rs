@@ -258,6 +258,31 @@ impl RingBuffer {
         self.written_total += 1;
     }
 
+    /// Record up to `frames` frames of silence and return how many were written.
+    ///
+    /// This is how a "gap" is pushed into the tape: existing audio moves toward the past and the
+    /// oldest frames fall off, so recording resumes after a blank stretch. Unlike
+    /// [`Self::write_frame`] it works while capture is paused (the gap is an explicit edit made
+    /// between takes); it writes nothing during playback, which reads the current layout. Cost is O(frames); callers sharing the ring with the audio thread
+    /// should write in small chunks and release the lock in between.
+    pub fn write_silence(&mut self, frames: usize) -> usize {
+        if self.playing || self.capacity == 0 {
+            return 0;
+        }
+        let mut remaining = frames;
+        while remaining > 0 {
+            let run = remaining.min(self.capacity - self.write_pos);
+            let end = self.write_pos + run;
+            self.left[self.write_pos..end].fill(0.0);
+            self.right[self.write_pos..end].fill(0.0);
+            self.write_pos = end % self.capacity;
+            self.filled = (self.filled + run).min(self.capacity);
+            self.written_total += run as u64;
+            remaining -= run;
+        }
+        frames
+    }
+
     /// Write interleaved stereo samples `[L,R,L,R,...]`. RT-safe if `samples` is given.
     pub fn write_interleaved(&mut self, samples: &[f32]) {
         let mut i = 0;
@@ -277,6 +302,41 @@ impl RingBuffer {
     }
 
     /// Absolute index of the oldest retained frame.
+    /// Frames of not-yet-recorded time at the left of the timeline.
+    ///
+    /// Normalized positions use a fixed, now-anchored timeline: `0.0` is one full buffer length
+    /// before now and `1.0` is the newest frame. Until the buffer fills, the empty time sits on
+    /// the left, so new audio always enters at the right edge instead of stretching what exists.
+    #[inline]
+    fn empty_lead(&self) -> usize {
+        self.capacity.saturating_sub(self.filled)
+    }
+
+    /// Timeline frame (`0..=capacity`) at normalized `t`, rounded down or up.
+    #[inline]
+    fn timeline_frame(&self, t: f32, round_up: bool) -> usize {
+        let x = f64::from(t.clamp(0.0, 1.0)) * self.capacity as f64;
+        (if round_up { x.ceil() } else { x.floor() }) as usize
+    }
+
+    /// Logical frame (`0` = oldest retained) at normalized `t`, clamped into `0..=filled`.
+    #[inline]
+    fn logical_at(&self, t: f32, round_up: bool) -> usize {
+        self.timeline_frame(t, round_up)
+            .saturating_sub(self.empty_lead())
+            .min(self.filled)
+    }
+
+    /// Resolve a normalized `(a, b)` timeline interval to the recorded frames it covers.
+    ///
+    /// Returns `None` when the interval holds no recorded audio (e.g. it lies entirely in the
+    /// not-yet-recorded part of the timeline).
+    pub fn selection_at(&self, a: f32, b: f32) -> Option<Selection> {
+        let start = self.logical_at(a.min(b), false);
+        let end = self.logical_at(a.max(b), true);
+        Selection::new(start, end)
+    }
+
     #[inline]
     fn oldest_abs(&self) -> u64 {
         self.written_total.saturating_sub(self.filled as u64)
@@ -292,8 +352,8 @@ impl RingBuffer {
         self.playing && self.loop_start_abs.is_some()
     }
 
-    /// Cue the playhead at normalized `start` and play through to normalized `end`
-    /// (`0.0` = oldest retained frame, `1.0` = newest), returning whether playback started.
+    /// Cue the playhead at normalized `start` and play through to normalized `end` (timeline
+    /// positions, see [`Self::empty_lead`]), returning whether playback started.
     ///
     /// This is how a selection is auditioned: the run stops at `end` instead of the live edge,
     /// and both bounds are resolved against the frames that exist right now.
@@ -304,9 +364,8 @@ impl RingBuffer {
         self.bake_shift();
         let oldest = self.oldest_abs();
         let filled = self.filled as u64;
-        let start_idx =
-            ((start.clamp(0.0, 1.0) * self.filled as f32).floor() as u64).min(filled - 1);
-        let end_idx = ((end.clamp(0.0, 1.0) * self.filled as f32).ceil() as u64).min(filled);
+        let start_idx = (self.logical_at(start, false) as u64).min(filled - 1);
+        let end_idx = self.logical_at(end, true) as u64;
         if end_idx <= start_idx {
             self.playing = false;
             self.play_abs = None;
@@ -326,7 +385,7 @@ impl RingBuffer {
         }
         let loop_start = self.play_abs.expect("successful playback has a playhead");
         self.loop_start_abs = Some(loop_start);
-        let cue = self.oldest_abs() + ((from.clamp(0.0, 1.0) * self.filled as f32).floor() as u64);
+        let cue = self.oldest_abs() + self.logical_at(from, false) as u64;
         if (loop_start..self.play_end_abs).contains(&cue) {
             self.play_abs = Some(cue);
         }
@@ -345,9 +404,8 @@ impl RingBuffer {
         }
         let oldest = self.oldest_abs();
         let filled = self.filled as u64;
-        let start_idx =
-            ((start.clamp(0.0, 1.0) * self.filled as f32).floor() as u64).min(filled - 1);
-        let end_idx = ((end.clamp(0.0, 1.0) * self.filled as f32).ceil() as u64).min(filled);
+        let start_idx = (self.logical_at(start, false) as u64).min(filled - 1);
+        let end_idx = self.logical_at(end, true) as u64;
         if end_idx <= start_idx {
             return false;
         }
@@ -449,7 +507,8 @@ impl RingBuffer {
         if pos < oldest || pos >= self.written_total {
             return None;
         }
-        Some(((pos - oldest) as f32 / self.filled as f32).clamp(0.0, 1.0))
+        let timeline = self.empty_lead() as u64 + (pos - oldest);
+        Some((timeline as f64 / self.capacity as f64).clamp(0.0, 1.0) as f32)
     }
 
     /// Pop the next stereo frame for output. RT-safe.
@@ -557,34 +616,52 @@ impl RingBuffer {
         view_start: f32,
         view_end: f32,
     ) -> Vec<(f32, f32)> {
-        if buckets == 0 || self.filled == 0 {
+        let Some(window) = self.peak_window(view_start, view_end) else {
             return Vec::new();
+        };
+        if buckets == 0 {
+            return Vec::new();
+        }
+        (0..buckets)
+            .map(|b| self.bucket_peak(window, buckets, b))
+            .collect()
+    }
+
+    /// Logical `(start_frame, span)` covered by a normalized timeline view, or `None` while
+    /// empty. `start_frame` is negative when the view reaches into not-yet-recorded time.
+    ///
+    /// Together with [`Self::bucket_peak`] this lets a caller scan peaks a few buckets at a time
+    /// and release a shared lock in between, so a long capture never stalls the audio thread.
+    pub fn peak_window(&self, view_start: f32, view_end: f32) -> Option<(i64, usize)> {
+        if self.filled == 0 {
+            return None;
         }
         let v_start = view_start.clamp(0.0, 1.0).min(view_end);
         let v_end = view_end.clamp(0.0, 1.0).max(v_start);
+        let first = self.timeline_frame(v_start, false);
+        let last = self.timeline_frame(v_end, true).max(first + 1);
+        Some((first as i64 - self.empty_lead() as i64, last - first))
+    }
 
-        let total_filled = self.filled as f32;
-        let start_frame = (v_start * total_filled).floor() as usize;
-        let end_frame = ((v_end * total_filled).ceil() as usize)
-            .min(self.filled)
-            .max(start_frame + 1);
-        let span = end_frame.saturating_sub(start_frame).max(1);
-
-        let mut peaks = Vec::with_capacity(buckets);
-        for b in 0..buckets {
-            let start = start_frame + b * span / buckets;
-            let end = (start_frame + (b + 1) * span / buckets).max(start + 1);
-            let mut max_l = 0.0f32;
-            let mut max_r = 0.0f32;
-            for logical in start..end.min(self.filled) {
-                if let Some((l, r)) = self.read_logical(logical) {
-                    max_l = max_l.max(l.abs());
-                    max_r = max_r.max(r.abs());
-                }
+    /// Max abs `(l, r)` of bucket `b` out of `buckets` across a [`Self::peak_window`].
+    ///
+    /// Frames past the filled audio read as silence, so a window taken before a clear stays safe.
+    pub fn bucket_peak(&self, window: (i64, usize), buckets: usize, b: usize) -> (f32, f32) {
+        let (start_frame, span) = window;
+        let buckets = buckets.max(1);
+        let start = start_frame + (b * span / buckets) as i64;
+        let end = (start_frame + ((b + 1) * span / buckets) as i64).max(start + 1);
+        let start = start.max(0) as usize;
+        let end = end.clamp(0, self.filled as i64) as usize;
+        let mut max_l = 0.0f32;
+        let mut max_r = 0.0f32;
+        for logical in start..end {
+            if let Some((l, r)) = self.read_logical(logical) {
+                max_l = max_l.max(l.abs());
+                max_r = max_r.max(r.abs());
             }
-            peaks.push((max_l, max_r));
         }
-        peaks
+        (max_l, max_r)
     }
 }
 
@@ -685,8 +762,10 @@ mod tests {
     }
 
     /// Ring with `frames` frames whose sample value equals the logical index.
+    /// A ring exactly full with `frames` frames valued by their logical index, so normalized
+    /// timeline positions map straight onto them.
     fn filled_ring(frames: usize) -> RingBuffer {
-        let mut rb = RingBuffer::with_capacity(48_000.0, (frames * 2).max(2));
+        let mut rb = RingBuffer::with_capacity(48_000.0, frames.max(1));
         for i in 0..frames {
             rb.write_frame(i as f32, -(i as f32));
         }
@@ -855,6 +934,53 @@ mod tests {
             Some((4.0, -4.0)),
             "the rotation wraps inside the filled audio"
         );
+    }
+
+    #[test]
+    fn a_partly_filled_buffer_sits_at_the_right_of_the_timeline() {
+        // 4 of 8 frames recorded: the audio occupies the right half, newest at 1.0.
+        let mut rb = RingBuffer::with_capacity(48_000.0, 8);
+        for i in 0..4 {
+            rb.write_frame(i as f32 + 1.0, 0.0);
+        }
+        let peaks = rb.waveform_peaks(8);
+        let left: Vec<f32> = peaks.iter().map(|p| p.0).collect();
+        assert_eq!(left, vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
+
+        assert_eq!(rb.selection_at(0.0, 0.5), None, "empty time holds no audio");
+        assert_eq!(rb.selection_at(0.75, 1.0), Selection::new(2, 4));
+        assert_eq!(rb.selection_at(0.25, 0.75), Selection::new(0, 2));
+
+        assert!(rb.play_range(0.75, 1.0));
+        assert_eq!(rb.playhead_fraction(), Some(0.75));
+        assert_eq!(rb.next_playback_frame(), Some((3.0, 0.0)));
+        assert!(!rb.play_range(0.0, 0.5), "nothing recorded there yet");
+    }
+
+    #[test]
+    fn silence_pushes_audio_toward_the_past() {
+        let mut rb = RingBuffer::with_capacity(48_000.0, 4);
+        for i in 1..=4 {
+            rb.write_frame(i as f32, 0.0);
+        }
+        assert_eq!(rb.write_silence(3), 3);
+        let left: Vec<f32> = rb.waveform_peaks(4).iter().map(|p| p.0).collect();
+        assert_eq!(left, vec![4.0, 0.0, 0.0, 0.0]);
+
+        rb.set_paused(true);
+        assert_eq!(rb.write_silence(1), 1, "a gap can be added between takes");
+        assert!(rb.play_range(0.0, 1.0));
+        assert_eq!(rb.write_silence(2), 0, "playback reads the current layout");
+    }
+
+    #[test]
+    fn new_audio_enters_at_the_right_edge() {
+        let mut rb = RingBuffer::with_capacity(48_000.0, 4);
+        rb.write_frame(1.0, 0.0);
+        assert_eq!(rb.waveform_peaks(4).last().unwrap().0, 1.0);
+        rb.write_frame(2.0, 0.0);
+        let left: Vec<f32> = rb.waveform_peaks(4).iter().map(|p| p.0).collect();
+        assert_eq!(left, vec![0.0, 0.0, 1.0, 2.0], "older audio scrolls left");
     }
 
     #[test]

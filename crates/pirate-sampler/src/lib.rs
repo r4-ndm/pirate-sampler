@@ -1,5 +1,6 @@
 pub mod chrome;
 pub mod clips;
+mod dock;
 pub mod editor;
 pub mod params;
 pub mod routing;
@@ -287,7 +288,11 @@ mod tests {
     fn side_panel_and_min_waveform_fit_window_width() {
         const {
             assert!(
-                editor::SIDE_W + editor::MIN_WAVEFORM_W + editor::HORIZONTAL_MARGINS
+                editor::SIDE_W
+                    + editor::GRIP_STRIP_W
+                    + editor::GRIP_STRIP_RIGHT_W
+                    + editor::MIN_WAVEFORM_W
+                    + editor::HORIZONTAL_MARGINS
                     <= editor::WINDOW_W,
                 "side panel + min waveform + margins exceeds window width"
             );

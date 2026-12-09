@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nih_plug_egui::egui;
-use pirate_sampler_dsp::{write_selection_wav, RingBuffer, Selection};
+use pirate_sampler_dsp::{copy_selection, write_interleaved_wav, RingBuffer, Selection};
 
 use crate::editor::EditorState;
 use crate::xdnd;
@@ -24,15 +24,12 @@ pub fn resolve_selection(ed: &EditorState) -> Result<(Selection, f32), String> {
     }
 
     let ring = ed.ring.lock();
-    let filled = ring.filled_frames();
-    if filled == 0 {
+    if ring.filled_frames() == 0 {
         return Err("Buffer is empty.".to_string());
     }
-    let start = (start_n * filled as f32).floor() as usize;
-    let end = ((end_n * filled as f32).ceil() as usize)
-        .min(filled)
-        .max(start + 1);
-    let sel = Selection::new(start, end).ok_or_else(|| "Invalid selection bounds.".to_string())?;
+    let sel = ring
+        .selection_at(start_n, end_n)
+        .ok_or_else(|| "Selection holds no recorded audio.".to_string())?;
     let sr = ring.sample_rate();
     Ok((sel, sr))
 }
@@ -70,11 +67,11 @@ fn render_selection_to_cache(
     let filename = format!("clip_{:.2}s_{}.wav", sel.len() as f32 / sr, timestamp);
     let file_path = dir.join(&filename);
 
-    {
-        let ring_guard = ring.lock();
-        write_selection_wav(&ring_guard, sel, &file_path)
-            .map_err(|e| format!("Failed to render clip: {e}"))?;
-    }
+    // Copy under the lock, write after releasing it: disk I/O must never stall the audio thread.
+    let samples =
+        copy_selection(&ring.lock(), sel).map_err(|e| format!("Failed to render clip: {e}"))?;
+    write_interleaved_wav(&samples, sr, &file_path)
+        .map_err(|e| format!("Failed to render clip: {e}"))?;
 
     let latest_path = dir.join("latest.wav");
     let _ = std::fs::copy(&file_path, &latest_path);
@@ -169,8 +166,12 @@ pub fn export_selection(ed: &EditorState) -> String {
         return "Export cancelled.".to_string();
     };
 
-    let ring = ed.ring.lock();
-    match write_selection_wav(&ring, sel, &path) {
+    // Copy under the lock, write after releasing it: disk I/O must never stall the audio thread.
+    let samples = match copy_selection(&ed.ring.lock(), sel) {
+        Ok(samples) => samples,
+        Err(e) => return format!("Export failed: {e}"),
+    };
+    match write_interleaved_wav(&samples, sr, &path) {
         Ok(()) => format!("Wrote {}", path.display()),
         Err(e) => format!("Export failed: {e}"),
     }

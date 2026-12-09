@@ -11,7 +11,9 @@
 use std::path::PathBuf;
 
 pub(crate) const DEFAULT_WINDOW_SIZE: (u32, u32) = (840, 400);
-pub(crate) const MIN_WINDOW_SIZE: (u32, u32) = (560, 44);
+/// 28 px tall fits exactly in Bitwig's title strip (the gap holding its logo, above the
+/// transport/time display) on a 1080p screen.
+pub(crate) const MIN_WINDOW_SIZE: (u32, u32) = (560, 28);
 pub(crate) const MAX_WINDOW_SIZE: (u32, u32) = (16_384, 16_384);
 
 const CONFIG_DIR: &str = "pirate-sampler";
@@ -48,11 +50,16 @@ pub(crate) fn save_window_size(size: (u32, u32)) {
 }
 
 fn config_path() -> Option<PathBuf> {
+    config_file(CONFIG_FILE)
+}
+
+/// A file in the app's config directory (`$XDG_CONFIG_HOME/pirate-sampler/`).
+pub(crate) fn config_file(name: &str) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(base.join(CONFIG_DIR).join(CONFIG_FILE))
+    Some(base.join(CONFIG_DIR).join(name))
 }
 
 fn parse_window_size(text: &str) -> Option<(u32, u32)> {
@@ -79,7 +86,7 @@ mod tests {
     #[test]
     fn parses_a_saved_size() {
         assert_eq!(parse_window_size("1200 500\n"), Some((1200, 500)));
-        assert_eq!(parse_window_size("  560 44 "), Some(MIN_WINDOW_SIZE));
+        assert_eq!(parse_window_size("  560 28 "), Some(MIN_WINDOW_SIZE));
     }
 
     #[test]
@@ -93,7 +100,7 @@ mod tests {
     #[test]
     fn rejects_sizes_below_the_window_minimum() {
         assert_eq!(parse_window_size("559 400"), None);
-        assert_eq!(parse_window_size("840 43"), None);
+        assert_eq!(parse_window_size("840 27"), None);
         assert_eq!(parse_window_size("0 0"), None);
     }
 
