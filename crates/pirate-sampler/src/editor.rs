@@ -384,6 +384,12 @@ fn handle_keyboard_shortcuts(
         }
     }
 
+    let quit_shortcut = egui_ctx
+        .input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::Q));
+    if quit_shortcut {
+        crate::chrome::quit();
+    }
+
     let copy_shortcut = egui_ctx
         .input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::C));
     if copy_shortcut && ed.selection.is_some() {
@@ -535,20 +541,21 @@ fn draw_side_panel(
             egui::vec2(badge_w, badge_h),
         );
         draw_logo_mark(ui, ui.painter(), badge_rect);
-        if !compact && !logo_only {
-            ui.painter().text(
-                egui::pos2(badge_rect.right() + 6.0, brand_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "PIRATE SAMPLER",
-                theme::font_small(),
-                theme::text(),
-            );
-        }
+        // Drawn below, once the header buttons are placed, and only if it fits before them.
+        let show_brand_text = !compact && !logo_only;
 
         let btn_dim = if compact { 14.0 } else { 16.0 };
         let btn_size = egui::vec2(btn_dim, btn_dim);
+        // Standalone only: the close button sits rightmost, then minimize, then More.
+        let close_btn = crate::is_standalone().then(|| {
+            egui::Rect::from_center_size(
+                egui::pos2(brand_rect.right() - btn_dim * 0.5, brand_rect.center().y),
+                btn_size,
+            )
+        });
+        let min_right = close_btn.map_or(brand_rect.right(), |r| r.left() - 4.0);
         let min_btn = egui::Rect::from_center_size(
-            egui::pos2(brand_rect.right() - btn_dim * 0.5, brand_rect.center().y),
+            egui::pos2(min_right - btn_dim * 0.5, brand_rect.center().y),
             btn_size,
         );
         let more_btn = egui::Rect::from_center_size(
@@ -573,10 +580,51 @@ fn draw_side_panel(
             crate::chrome::begin_move();
         }
 
+        if show_brand_text {
+            let galley = ui.painter().layout_no_wrap(
+                "PIRATE SAMPLER".to_string(),
+                theme::font_small(),
+                theme::text(),
+            );
+            let text_left = badge_rect.right() + 6.0;
+            let room = more_btn.left() - 4.0 - text_left;
+            if galley.size().x <= room {
+                ui.painter().galley(
+                    egui::pos2(text_left, brand_rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    theme::text(),
+                );
+            } else {
+                // Too narrow for one line next to the header buttons: stack it as a two-line
+                // badge label instead of dropping it.
+                let font = egui::FontId::proportional(9.0);
+                let lines = ["PIRATE", "SAMPLER"].map(|word| {
+                    ui.painter()
+                        .layout_no_wrap(word.to_string(), font.clone(), theme::text())
+                });
+                if lines.iter().all(|g| g.size().x <= room) {
+                    let line_h = lines[0].size().y - 1.0;
+                    let top = brand_rect.center().y - line_h;
+                    for (i, galley) in lines.into_iter().enumerate() {
+                        ui.painter().galley(
+                            egui::pos2(text_left, top + i as f32 * line_h),
+                            galley,
+                            theme::text(),
+                        );
+                    }
+                }
+            }
+        }
+
         draw_header_more_menu(ui, more_btn, egui_ctx, setter, params, ed);
 
         if draw_minimize_button(ui, min_btn, "minimize_btn") {
             crate::chrome::minimize();
+        }
+        if let Some(close_btn) = close_btn {
+            if draw_close_button(ui, close_btn, "close_btn") {
+                crate::chrome::quit();
+            }
         }
     }
 
@@ -804,6 +852,22 @@ fn draw_header_more_menu(
                 };
             }
 
+            if crate::is_standalone() {
+                ui.separator();
+                let (r_quit, _) =
+                    ui.allocate_exact_size(egui::vec2(item_w, btn_h), egui::Sense::hover());
+                if draw_transport_button_in_rect(
+                    ui,
+                    r_quit,
+                    "menu_quit",
+                    "Quit (Ctrl+Q)",
+                    true,
+                    false,
+                ) {
+                    crate::chrome::quit();
+                }
+            }
+
             ui.separator();
             draw_single_line_status(ui, item_w, &ed.status);
         },
@@ -814,13 +878,7 @@ fn draw_header_more_menu(
 /// pops it back out. A pushpin, pressed in and lit while docked, tilted and dim while free.
 fn draw_dock_button(ui: &mut egui::Ui, rect: egui::Rect, id: &str, ed: &mut EditorState) {
     let docked = crate::chrome::is_docked();
-    let resp = ui
-        .interact(rect, ui.id().with(id), egui::Sense::click())
-        .on_hover_text(if docked {
-            "Unstick from Bitwig"
-        } else {
-            "Stick to the top of Bitwig"
-        });
+    let resp = ui.interact(rect, ui.id().with(id), egui::Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -874,6 +932,45 @@ fn draw_dock_button(ui: &mut egui::Ui, rect: egui::Rect, id: &str, ed: &mut Edit
             egui::Stroke::new(1.0_f32, colour),
         );
     }
+}
+
+/// The app's own close button (the frameless window has no title bar): an X, styled like the
+/// minimize button.
+fn draw_close_button(ui: &mut egui::Ui, rect: egui::Rect, id: &str) -> bool {
+    let resp = ui.interact(rect, ui.id().with(id), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    let (fill, stroke) = if resp.hovered() {
+        (theme::hover_fill(), theme::text())
+    } else {
+        (Color32::TRANSPARENT, theme::stroke())
+    };
+    painter.rect_filled(rect, egui::CornerRadius::same(0), fill);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(0),
+        egui::Stroke::new(1.0_f32, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let arm = (rect.width() * 0.22).clamp(2.0, 3.5);
+    let c = rect.center();
+    let colour = if resp.hovered() {
+        theme::danger()
+    } else {
+        theme::muted()
+    };
+    let cross = egui::Stroke::new(1.5_f32, colour);
+    painter.line_segment(
+        [c + egui::vec2(-arm, -arm), c + egui::vec2(arm, arm)],
+        cross,
+    );
+    painter.line_segment(
+        [c + egui::vec2(-arm, arm), c + egui::vec2(arm, -arm)],
+        cross,
+    );
+    resp.clicked()
 }
 
 fn draw_minimize_button(ui: &mut egui::Ui, rect: egui::Rect, id: &str) -> bool {
@@ -1086,11 +1183,17 @@ fn draw_side_by_side_source_toggle(
     // Single-row (docked) layout: stick button, logo, knob and the two source buttons spread
     // across the row with equal gaps between them and at both ends.
     let badge_w = (seg_h * (52.0 / 44.0)).round();
-    let inline_widths = [DOCK_BTN, badge_w, GAIN_KNOB_SIZE, seg_h, seg_h];
+    // Standalone adds a close button at the end (the frameless window has no title bar).
+    let close_w = if crate::is_standalone() {
+        DOCK_BTN
+    } else {
+        0.0
+    };
+    let inline_widths = [DOCK_BTN, badge_w, GAIN_KNOB_SIZE, seg_h, seg_h, close_w];
     let inline_gap = ((row_rect.width() - inline_widths.iter().sum::<f32>())
         / (inline_widths.len() + 1) as f32)
         .max(1.0);
-    let mut inline_x = [0.0_f32; 5];
+    let mut inline_x = [0.0_f32; 6];
     let mut cursor = row_rect.left() + inline_gap;
     for (slot, w) in inline_x.iter_mut().zip(inline_widths) {
         *slot = cursor;
@@ -1105,6 +1208,15 @@ fn draw_side_by_side_source_toggle(
     if show_inline_logo {
         let badge_h = seg_h;
         let badge_x = inline_x[1];
+        if close_w > 0.0 {
+            let close_rect = egui::Rect::from_min_size(
+                egui::pos2(inline_x[5], row_rect.center().y - DOCK_BTN * 0.5),
+                egui::vec2(DOCK_BTN, DOCK_BTN),
+            );
+            if draw_close_button(ui, close_rect, "inline_close_btn") {
+                crate::chrome::quit();
+            }
+        }
         let dock_rect = egui::Rect::from_min_size(
             egui::pos2(inline_x[0], row_rect.center().y - DOCK_BTN * 0.5),
             egui::vec2(DOCK_BTN, DOCK_BTN),
@@ -1492,9 +1604,6 @@ fn draw_playback_gain(
     } else {
         draw_silver_knob(painter, center, norm);
     }
-    response.on_hover_text(format!(
-        "Playback gain: {gain:.1} dB\nDrag up/down; double-click to reset"
-    ));
 }
 
 fn playback_gain_from_drag(start_gain: f32, vertical_distance: f32) -> f32 {

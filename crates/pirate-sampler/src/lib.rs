@@ -226,7 +226,15 @@ impl Vst3Plugin for PirateSampler {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Tools];
 }
 
-nih_export_vst3!(PirateSampler);
+// The VST3 COM macros this expands into end expressions with a semicolon, which newer rustc
+// (1.100+) warns about, and `-D warnings` turns into an error. The code is upstream's, not ours;
+// `unknown_lints` keeps older toolchains, which lack this lint, quiet.
+#[allow(unknown_lints, semicolon_in_expressions_from_non_local_macros)]
+mod vst3_export {
+    use super::PirateSampler;
+    use nih_plug::prelude::*;
+    nih_export_vst3!(PirateSampler);
+}
 // CLAP optional later — trait implemented for forward compatibility; export disabled for v1 formats.
 // nih_export_clap!(PirateSampler);
 
