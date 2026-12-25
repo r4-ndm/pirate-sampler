@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nih_plug_egui::egui;
-use pirate_sampler_dsp::{copy_selection, write_interleaved_wav, RingBuffer, Selection};
+use pirate_sampler_dsp::{
+    copy_selection, trim_silence, write_interleaved_wav, RingBuffer, Selection,
+};
 
 use crate::editor::EditorState;
 use crate::xdnd;
@@ -53,7 +55,8 @@ pub fn open_clips_folder() -> String {
 }
 
 /// Renders the current selection to a timestamped WAV file in the clips cache directory
-/// and updates `latest.wav`. Returns `(filename, full_path)`.
+/// and updates `latest.wav`. Leading and trailing silence is trimmed so drag-out and clipboard
+/// copies start and end on the audio. Returns `(filename, full_path)`.
 fn render_selection_to_cache(
     ring: &parking_lot::Mutex<RingBuffer>,
     sel: Selection,
@@ -64,13 +67,18 @@ fn render_selection_to_cache(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let filename = format!("clip_{:.2}s_{}.wav", sel.len() as f32 / sr, timestamp);
-    let file_path = dir.join(&filename);
 
     // Copy under the lock, write after releasing it: disk I/O must never stall the audio thread.
     let samples =
         copy_selection(&ring.lock(), sel).map_err(|e| format!("Failed to render clip: {e}"))?;
-    write_interleaved_wav(&samples, sr, &file_path)
+    let samples = trim_silence(&samples);
+    let filename = format!(
+        "clip_{:.2}s_{}.wav",
+        (samples.len() / 2) as f32 / sr,
+        timestamp
+    );
+    let file_path = dir.join(&filename);
+    write_interleaved_wav(samples, sr, &file_path)
         .map_err(|e| format!("Failed to render clip: {e}"))?;
 
     let latest_path = dir.join("latest.wav");
