@@ -85,9 +85,41 @@ pub fn draw_waveform_card(
 
     draw_playhead(&painter, plot_rect, ed.view_range, playhead);
 
+    if ed.drop_hover {
+        draw_drop_hover(&painter, plot_rect);
+    }
+
     if ed.freeze_view {
         draw_state_stamp(&painter, plot_rect, "FROZEN");
     }
+}
+
+/// Full-plot highlight shown while an audio file is dragged over the window.
+fn draw_drop_hover(painter: &egui::Painter, plot_rect: egui::Rect) {
+    let glass = plot_rect.shrink(BEZEL_EDGE);
+    painter.rect_filled(
+        glass,
+        egui::CornerRadius::ZERO,
+        Color32::from_black_alpha(170),
+    );
+    painter.rect_stroke(
+        glass,
+        egui::CornerRadius::ZERO,
+        egui::Stroke::new(2.0_f32, theme::accent_hover()),
+        egui::StrokeKind::Inside,
+    );
+    let font = if plot_rect.height() < 60.0 {
+        theme::font_small()
+    } else {
+        theme::font_body()
+    };
+    painter.text(
+        plot_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "DROP TO LOAD",
+        font,
+        theme::accent_hover(),
+    );
 }
 
 /// Scale the bezel's edges independently so its corners retain their proportions.

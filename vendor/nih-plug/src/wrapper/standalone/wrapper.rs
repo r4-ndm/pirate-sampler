@@ -210,6 +210,21 @@ impl<P: Plugin, B: Backend<P>> WindowHandler for WrapperWindowHandler<P, B> {
             baseview::Event::Window(baseview::WindowEvent::WillClose) => {
                 self.shutdown_audio_and_jack();
             }
+            baseview::Event::Mouse(
+                baseview::MouseEvent::DragEntered { .. }
+                | baseview::MouseEvent::DragMoved { .. },
+            ) => {
+                crate::editor::set_drag_hover(true);
+            }
+            baseview::Event::Mouse(baseview::MouseEvent::DragLeft) => {
+                crate::editor::set_drag_hover(false);
+            }
+            baseview::Event::Mouse(baseview::MouseEvent::DragDropped { data, .. }) => {
+                crate::editor::set_drag_hover(false);
+                if let baseview::DropData::Files(paths) = data {
+                    crate::editor::push_dropped_files(paths);
+                }
+            }
             _ => {}
         }
 

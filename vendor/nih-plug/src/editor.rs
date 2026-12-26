@@ -3,9 +3,46 @@
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
 use std::any::Any;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::prelude::GuiContext;
+
+/// Files dropped onto the standalone window through native drag-and-drop, waiting for the
+/// editor to pick them up on its next frame.
+static DROPPED_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Whether a native drag is hovering over the standalone window.
+static DRAG_HOVER: AtomicBool = AtomicBool::new(false);
+
+/// Queue files dropped on the standalone window for the editor to load.
+pub fn push_dropped_files(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Ok(mut queue) = DROPPED_FILES.lock() {
+        queue.extend(paths);
+    }
+}
+
+/// Take the files dropped since the last call.
+pub fn take_dropped_files() -> Vec<PathBuf> {
+    DROPPED_FILES
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
+}
+
+/// Record whether a native drag is currently hovering over the standalone window.
+pub fn set_drag_hover(active: bool) {
+    DRAG_HOVER.store(active, Ordering::Relaxed);
+}
+
+/// Whether a native drag is currently hovering over the standalone window.
+pub fn drag_hover() -> bool {
+    DRAG_HOVER.load(Ordering::Relaxed)
+}
 
 /// An editor for a [`Plugin`][crate::prelude::Plugin].
 pub trait Editor: Send {

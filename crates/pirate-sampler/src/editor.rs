@@ -110,6 +110,10 @@ pub struct EditorState {
     pub input_source: AudioInputSource,
     pub active_links: Vec<(String, String)>,
     pub always_on_top: bool,
+    /// A dropped audio clip decoding on a background thread, if any.
+    pub pending_clip_load: Option<crate::clips::PendingClipLoad>,
+    /// Whether a native file drag is hovering over the window.
+    pub drop_hover: bool,
 }
 
 impl EditorState {
@@ -133,6 +137,8 @@ impl EditorState {
             input_source: AudioInputSource::SystemAudio,
             active_links: Vec::new(),
             always_on_top: true,
+            pending_clip_load: None,
+            drop_hover: false,
         }
     }
 }
@@ -243,6 +249,10 @@ pub fn create(
         (),
         |egui_ctx, _| {
             theme::apply(egui_ctx);
+            #[cfg(target_os = "linux")]
+            if crate::is_standalone() {
+                crate::ableton_drag::start();
+            }
         },
         move |egui_ctx, setter, _state| {
             theme::apply(egui_ctx);
@@ -250,6 +260,7 @@ pub fn create(
             #[cfg(target_os = "linux")]
             if let Some(window_id) = nih_plug_egui::parent_x11_window() {
                 crate::chrome::attach(window_id, initial_window_size.0, initial_window_size.1);
+                crate::ableton_drag::set_window(window_id);
             }
             crate::chrome::pump_move();
             crate::chrome::pump_resize();
@@ -257,6 +268,23 @@ pub fn create(
             egui_ctx.request_repaint_after(std::time::Duration::from_millis(33));
 
             let mut ed = shared.lock();
+
+            let dropped = nih_plug::editor::take_dropped_files();
+            if !dropped.is_empty() {
+                let status = crate::clips::start_dropped_load(&mut ed, dropped);
+                ed.status = status;
+            }
+            match crate::clips::poll_dropped_load(&mut ed) {
+                Some(crate::clips::DropLoadOutcome::Loaded(status)) => {
+                    set_params_pause(setter, &params, true);
+                    ed.status = status;
+                }
+                Some(crate::clips::DropLoadOutcome::Failed(status)) => {
+                    ed.status = status;
+                }
+                None => {}
+            }
+            ed.drop_hover = nih_plug::editor::drag_hover();
 
             let (is_empty, (peak_l, peak_r)) = {
                 let mut ring = ed.ring.lock();
@@ -332,6 +360,15 @@ pub fn create(
                 });
         },
     )
+}
+
+fn set_params_pause(setter: &ParamSetter, params: &Arc<PirateSamplerParams>, paused: bool) {
+    if params.pause.value() == paused {
+        return;
+    }
+    setter.begin_set_parameter(&params.pause);
+    setter.set_parameter(&params.pause, paused);
+    setter.end_set_parameter(&params.pause);
 }
 
 fn handle_keyboard_shortcuts(

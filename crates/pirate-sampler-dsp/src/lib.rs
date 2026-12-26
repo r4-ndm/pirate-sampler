@@ -5,10 +5,12 @@
 //! - no locks
 //! - no syscalls
 
+mod decode;
 mod export;
 mod params;
 mod ring;
 
+pub use decode::{decode_clip_file, ClipDecodeError, DecodedClip};
 pub use export::{
     copy_selection, trim_silence, write_interleaved_wav, write_selection_wav, WavExportError,
 };
