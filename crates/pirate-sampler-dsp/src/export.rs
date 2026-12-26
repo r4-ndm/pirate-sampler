@@ -39,6 +39,30 @@ impl std::fmt::Display for WavExportError {
 
 impl std::error::Error for WavExportError {}
 
+/// Amplitude at or below which a stereo frame counts as silence (-60 dBFS).
+pub const SILENCE_THRESHOLD: f32 = 0.001;
+
+/// Trim leading and trailing silent frames from interleaved stereo samples.
+///
+/// Only the start and the end are trimmed: silence between the first and last audible frame is
+/// kept. A frame is silent when both channels are at or below [`SILENCE_THRESHOLD`] in magnitude.
+/// Returns the input unchanged when every frame is silent, so a silent clip never becomes empty.
+pub fn trim_silence(samples: &[f32]) -> &[f32] {
+    let frames = samples.len() / 2;
+    let audible = |frame: usize| {
+        samples[frame * 2].abs() > SILENCE_THRESHOLD
+            || samples[frame * 2 + 1].abs() > SILENCE_THRESHOLD
+    };
+    let Some(first) = (0..frames).find(|&frame| audible(frame)) else {
+        return samples;
+    };
+    let last = (first..frames)
+        .rev()
+        .find(|&frame| audible(frame))
+        .unwrap_or(first);
+    &samples[first * 2..(last + 1) * 2]
+}
+
 /// Write a logical selection from `buffer` to `path` as 32-bit float stereo WAV.
 pub fn write_selection_wav(
     buffer: &RingBuffer,
@@ -114,5 +138,44 @@ mod tests {
         assert_eq!(data.len(), 4 * 2);
         assert!((data[0] - 0.2).abs() < 1e-6);
         assert!((data[1] - (-0.2)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trim_silence_cuts_only_the_edges_and_keeps_middle_silence() {
+        let samples = [
+            0.0,
+            0.0,
+            0.0005,
+            -0.0005,
+            0.5,
+            0.25,
+            0.0,
+            0.0,
+            0.0,
+            0.75,
+            0.0,
+            SILENCE_THRESHOLD,
+            0.0,
+            0.0,
+        ];
+        assert_eq!(
+            trim_silence(&samples),
+            &[0.5, 0.25, 0.0, 0.0, 0.0, 0.75],
+            "silence between audible frames must stay"
+        );
+    }
+
+    #[test]
+    fn trim_silence_keeps_fully_audible_and_all_silent_inputs() {
+        let audible = [0.1, -0.1, 0.2, -0.2];
+        assert_eq!(trim_silence(&audible), audible);
+
+        let silent = [0.0, 0.0, 0.0002, -0.0002];
+        assert_eq!(
+            trim_silence(&silent),
+            silent,
+            "a silent clip stays non-empty"
+        );
+        assert_eq!(trim_silence(&[]), &[] as &[f32]);
     }
 }

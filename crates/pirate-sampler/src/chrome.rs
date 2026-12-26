@@ -27,7 +27,7 @@
 #[cfg(target_os = "linux")]
 pub use imp::{
     attach, begin_move, begin_resize, ensure_min_height, is_docked, minimize, pump_dock, pump_move,
-    pump_resize, set_always_on_top, toggle_dock,
+    pump_resize, quit, set_always_on_top, toggle_dock,
 };
 
 /// Which grab strip started a resize: the edge that follows the pointer. The opposite edge
@@ -52,6 +52,11 @@ pub enum DockToggle {
 mod imp {
     pub fn attach(_window: u32, _width: u32, _height: u32) {}
     pub fn minimize() {}
+    pub fn quit() {
+        if crate::is_standalone() {
+            std::process::exit(0);
+        }
+    }
     pub fn begin_move() {}
     pub fn pump_move() {}
     pub fn begin_resize(_edge: super::ResizeEdge) {}
@@ -336,6 +341,18 @@ mod imp {
             };
             send_client_message(chrome, wm_change_state, [ICONIC_STATE, 0, 0, 0, 0]);
         });
+    }
+
+    /// Quit the standalone app. The frameless window has no title-bar close button, so this is the
+    /// app's own. It exits the process directly rather than sending ourselves `WM_DELETE_WINDOW`:
+    /// nih-plug's standalone close path panics on a re-entrant borrow in `shutdown_audio_and_jack`
+    /// and can leave the process running without a window. Nothing needs flushing: the window size
+    /// and dock are saved as they change, and PipeWire drops our links when the client goes away.
+    /// Never does anything inside a host: exiting there would take the DAW down with us.
+    pub fn quit() {
+        if crate::is_standalone() {
+            std::process::exit(0);
+        }
     }
 
     /// Remember where the pointer and the window were when the drag started.

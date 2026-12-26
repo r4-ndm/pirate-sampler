@@ -38,10 +38,49 @@ state/automation is not wired up. Do not build host-specific features without a 
 
 - **Left-drag** outside a brace: create a selection.
 - **Press inside the brace and drag**: drag the clip into a DAW (no nested selection).
+- **Drop a WAV file on the window** (or drag an audio clip out of Bitwig Studio): decode it, pause capture, replace the buffer with the clip, and select it (ready to drag out). For Ableton Live under Wine, see [Ableton Live under Wine](#ableton-live-under-wine-optional).
 - **Drag a brace edge**: resize; a running loop follows live.
 - **Right-click**: toggle playback (a selection loops; otherwise the capture plays once).
 - **Drag outside a loop brace**: scrub the captured audio under the fixed loop.
 - **Right-drag**: pan; **scroll**: zoom; **Esc**: clear the selection.
+
+## Ableton Live under Wine (optional)
+
+Native drag-out and drop-in use XDND, which works with Bitwig Studio and file managers. Ableton
+Live running under Wine cannot start native X11 drags, so an optional Wine-side bridge is included
+for dragging clips and browser samples from Ableton into Pirate Sampler. It is Linux standalone
+only and does nothing unless you install and inject the helper.
+
+The helper is a small DLL plus injector in `tools/ableton-drag/`. The DLL watches Wine's OLE drag
+tracker, reads the dragged `CF_HDROP` files and sends the Unix paths over loopback UDP port
+`47823` to `crates/pirate-sampler/src/ableton_drag.rs`. That module detects the button release
+over the Pirate Sampler window and loads the files through the normal dropped-file path. It replies
+to the helper, which posts Escape to Wine's drag tracker so Wine's drag loop ends cleanly and
+Ableton stays responsive after a drop to a native X11 window.
+
+Build and install (needs `clang`, `lld` and Wine's MinGW import libraries):
+
+```bash
+tools/ableton-drag/build.sh
+mkdir -p ~/.local/share/pirate-sampler/ableton-drag
+cp target/ableton-drag/ps_ableton_drag.dll target/ableton-drag/ps_ableton_inject.exe \
+   tools/ableton-drag/ps-ableton-drag-inject.sh ~/.local/share/pirate-sampler/ableton-drag/
+```
+
+Start Ableton Live under Wine, then inject the bridge into the running process:
+
+```bash
+~/.local/share/pirate-sampler/ableton-drag/ps-ableton-drag-inject.sh
+```
+
+The script defaults to `WINEPREFIX=$HOME/.wine-abl13` and `WINE_ROOT=/opt/ableton-wine`; override
+those variables for another prefix. To inject automatically, call the script in the background
+from your launcher after starting Wine, retrying until the Ableton process is ready.
+
+Restart `target/release/pirate-sampler` after updating. Drag a clip or sample from Ableton onto
+the window: it highlights and shows `DROP TO LOAD`, then loads on release. Only one Pirate Sampler
+instance can listen on port `47823` at a time. Set `PIRATE_SAMPLER_XDND_DEBUG=1` on both Ableton
+and Pirate Sampler to log bridge traffic (the DLL logs to `/tmp/pirate-sampler-ableton-drag.log`).
 
 ## Workspace
 

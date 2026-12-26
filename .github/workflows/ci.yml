@@ -15,7 +15,7 @@ jobs:
       - name: System deps (egui / nih-plug)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+          sudo apt-get install -y libasound2-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libx11-xcb-dev libxcursor-dev libgl-dev libjack-jackd2-dev
       - run: cargo fmt --all -- --check
       - run: cargo clippy -p pirate-sampler-dsp -p pirate-sampler -- -D warnings
       - run: cargo test --workspace --exclude xtask
